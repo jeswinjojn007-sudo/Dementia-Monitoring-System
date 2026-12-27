@@ -17,6 +17,30 @@ import {
 
 type CanonicalRoomKey = "BEDROOM" | "WASHROOM" | "LIVINGROOM" | "KITCHEN";
 
+interface ExtendedSensorFields {
+  occupied_b?: number;
+  occupied_w?: number;
+  occupied_l?: number;
+  occupied_k?: number;
+  sensor_enable_b?: number;
+  sensor_enable_w?: number;
+  sensor_enable_l?: number;
+  sensor_enable_k?: number;
+  last_transition?: string;
+  transition_count?: number;
+}
+
+const HOUSE_TOPOLOGY: {
+  key: CanonicalRoomKey;
+  label: string;
+  shortLabel: string;
+}[] = [
+  { key: "WASHROOM", label: "Washroom", shortLabel: "Washroom" },
+  { key: "BEDROOM", label: "Bedroom", shortLabel: "Bedroom" },
+  { key: "LIVINGROOM", label: "Living Room", shortLabel: "Living Room" },
+  { key: "KITCHEN", label: "Kitchen", shortLabel: "Kitchen" },
+];
+
 function normalizeRoomKey(raw?: string | null): CanonicalRoomKey | null {
   if (!raw) return null;
   const cleaned = raw
@@ -30,6 +54,44 @@ function normalizeRoomKey(raw?: string | null): CanonicalRoomKey | null {
     return "LIVINGROOM";
   if (cleaned === "KITCHEN") return "KITCHEN";
   return null;
+}
+
+// Matches the 5 Route-Based Sensor Activation Rules:
+// NIL -> [BEDROOM]
+// BEDROOM -> [WASHROOM, LIVINGROOM]
+// WASHROOM -> [BEDROOM]
+// LIVINGROOM -> [BEDROOM, KITCHEN]
+// KITCHEN -> [LIVINGROOM]
+function getAllowedNextRooms(
+  currentRoom: CanonicalRoomKey | null,
+): CanonicalRoomKey[] {
+  switch (currentRoom) {
+    case "BEDROOM":
+      return ["WASHROOM", "LIVINGROOM"];
+    case "WASHROOM":
+      return ["BEDROOM"];
+    case "LIVINGROOM":
+      return ["BEDROOM", "KITCHEN"];
+    case "KITCHEN":
+      return ["LIVINGROOM"];
+    default:
+      return ["BEDROOM"];
+  }
+}
+
+function getRouteRuleSummary(currentRoom: CanonicalRoomKey | null): string {
+  switch (currentRoom) {
+    case "BEDROOM":
+      return "Patient is in Bedroom → Washroom and Living Room sensors are ENABLED. Kitchen is DISABLED.";
+    case "WASHROOM":
+      return "Patient is in Washroom → Only Bedroom sensor is ENABLED to detect return.";
+    case "LIVINGROOM":
+      return "Patient is in Living Room → Bedroom and Kitchen sensors are ENABLED. Washroom is DISABLED.";
+    case "KITCHEN":
+      return "Patient is in Kitchen → Only Living Room sensor is ENABLED to detect return.";
+    default:
+      return "Monitoring not started (NIL) → Only Bedroom sensor is ENABLED to begin tracking.";
+  }
 }
 
 function toUnitProbability(score?: number): number | null {
@@ -57,21 +119,46 @@ export default function CaregiverDashboardPage() {
     Boolean(user && profile) &&
     (profile?.role === "caregiver" || profile?.role === "admin");
 
+  const extendedSensor = sensorData as
+    | (typeof sensorData & ExtendedSensorFields)
+    | null;
+
   const activeRoomKey = useMemo(
     () => normalizeRoomKey(sensorData?.c_pos),
     [sensorData?.c_pos],
   );
 
+  const allowedNextRooms = useMemo(
+    () => getAllowedNextRooms(activeRoomKey),
+    [activeRoomKey],
+  );
+
   const rooms = useMemo(() => {
     const currentDwell = Number(sensorData?.t_spend ?? 0);
+
+    const isSensorEnabled = (
+      key: CanonicalRoomKey,
+      espFlag?: number,
+    ): boolean => {
+      if (typeof espFlag === "number") {
+        return espFlag === 1;
+      }
+      return allowedNextRooms.includes(key);
+    };
 
     return [
       {
         key: "BEDROOM" as CanonicalRoomKey,
         title: "Bedroom",
-        subtitle: "Baseline Rest Zone",
-        sensorActive: Number(sensorData?.b ?? 0) === 1,
-        isCurrent: activeRoomKey === "BEDROOM",
+        subtitle: "Baseline Rest Zone (GPIO 13)",
+        rawPirHigh: Number(sensorData?.b ?? 0) === 1,
+        isCurrent:
+          activeRoomKey === "BEDROOM" ||
+          Number(extendedSensor?.occupied_b ?? 0) === 1,
+        isPathEnabled: isSensorEnabled(
+          "BEDROOM",
+          extendedSensor?.sensor_enable_b,
+        ),
         dwellSeconds: activeRoomKey === "BEDROOM" ? currentDwell : 0,
         limitSeconds: settings.bedroom_reset_seconds,
         limitLabel: `${settings.bedroom_reset_seconds}s reset window`,
@@ -81,9 +168,15 @@ export default function CaregiverDashboardPage() {
       {
         key: "WASHROOM" as CanonicalRoomKey,
         title: "Washroom",
-        subtitle: "High-Priority Dwell Zone",
-        sensorActive: Number(sensorData?.w ?? 0) === 1,
-        isCurrent: activeRoomKey === "WASHROOM",
+        subtitle: "Connected to Bedroom (GPIO 23)",
+        rawPirHigh: Number(sensorData?.w ?? 0) === 1,
+        isCurrent:
+          activeRoomKey === "WASHROOM" ||
+          Number(extendedSensor?.occupied_w ?? 0) === 1,
+        isPathEnabled: isSensorEnabled(
+          "WASHROOM",
+          extendedSensor?.sensor_enable_w,
+        ),
         dwellSeconds: activeRoomKey === "WASHROOM" ? currentDwell : 0,
         limitSeconds: thresholds.washroom,
         limitLabel: `${thresholds.washroom}s max dwell`,
@@ -93,9 +186,15 @@ export default function CaregiverDashboardPage() {
       {
         key: "LIVINGROOM" as CanonicalRoomKey,
         title: "Living Room",
-        subtitle: "Common Wandering Zone",
-        sensorActive: Number(sensorData?.l ?? 0) === 1,
-        isCurrent: activeRoomKey === "LIVINGROOM",
+        subtitle: "Hub: Bedroom ↔ Kitchen (GPIO 22)",
+        rawPirHigh: Number(sensorData?.l ?? 0) === 1,
+        isCurrent:
+          activeRoomKey === "LIVINGROOM" ||
+          Number(extendedSensor?.occupied_l ?? 0) === 1,
+        isPathEnabled: isSensorEnabled(
+          "LIVINGROOM",
+          extendedSensor?.sensor_enable_l,
+        ),
         dwellSeconds: activeRoomKey === "LIVINGROOM" ? currentDwell : 0,
         limitSeconds: thresholds.living_room,
         limitLabel: `${thresholds.living_room}s max dwell`,
@@ -105,9 +204,15 @@ export default function CaregiverDashboardPage() {
       {
         key: "KITCHEN" as CanonicalRoomKey,
         title: "Kitchen",
-        subtitle: "Appliance & Activity Zone",
-        sensorActive: Number(sensorData?.k ?? 0) === 1,
-        isCurrent: activeRoomKey === "KITCHEN",
+        subtitle: "Connected to Living Room (GPIO 21)",
+        rawPirHigh: Number(sensorData?.k ?? 0) === 1,
+        isCurrent:
+          activeRoomKey === "KITCHEN" ||
+          Number(extendedSensor?.occupied_k ?? 0) === 1,
+        isPathEnabled: isSensorEnabled(
+          "KITCHEN",
+          extendedSensor?.sensor_enable_k,
+        ),
         dwellSeconds: activeRoomKey === "KITCHEN" ? currentDwell : 0,
         limitSeconds: thresholds.kitchen,
         limitLabel: `${thresholds.kitchen}s max dwell`,
@@ -117,7 +222,9 @@ export default function CaregiverDashboardPage() {
     ];
   }, [
     sensorData,
+    extendedSensor,
     activeRoomKey,
+    allowedNextRooms,
     settings.bedroom_reset_seconds,
     thresholds.washroom,
     thresholds.living_room,
@@ -165,7 +272,17 @@ export default function CaregiverDashboardPage() {
   const abnormalPct = toUnitProbability(assessment?.lstm_abnormal_score);
   const lastUpdatedText = assessment?.updated_at
     ? formatInboxTimestamp(assessment.updated_at)
-    : "Awaiting live packet";
+    : "Live ESP32 sync";
+
+  const effectiveRoute =
+    assessment?.route && assessment.route.trim().length > 0
+      ? assessment.route
+      : extendedSensor?.last_transition &&
+          extendedSensor.last_transition !== "NIL"
+        ? extendedSensor.last_transition.replace(/>/g, " -> ")
+        : sensorData?.c_pos && sensorData.c_pos !== "NIL"
+          ? sensorData.c_pos
+          : undefined;
 
   return (
     <div className="space-y-8">
@@ -177,7 +294,7 @@ export default function CaregiverDashboardPage() {
               isDark ? "text-[#6eb795]" : "text-[#378d6b]"
             }`}
           >
-            Real-Time Spatial &amp; LSTM Telemetry
+            Real-Time Spatial &amp; Route-Filtered Telemetry
           </p>
           <h1 className="mt-1.5 text-3xl font-semibold tracking-[-0.03em]">
             Live Monitoring Command Center
@@ -249,7 +366,7 @@ export default function CaregiverDashboardPage() {
               isDark ? "text-[#8b948a]" : "text-[#62665e]"
             }`}
           >
-            Current Patient Location
+            Current Latched Room
           </p>
           <div className="mt-2.5 flex items-center gap-3">
             <span
@@ -266,16 +383,19 @@ export default function CaregiverDashboardPage() {
             </span>
             <div>
               <p className="text-xl font-bold tracking-tight">
-                {activeRoomDisplay.label}
+                {sensorData?.c_pos === "NIL"
+                  ? "Awaiting Bedroom"
+                  : activeRoomDisplay.label}
               </p>
               <p
                 className={`text-xs ${
                   isDark ? "text-[#8b948a]" : "text-[#62665e]"
                 }`}
               >
-                {sensorData?.c_pos
-                  ? `Sensor code: ${sensorData.c_pos}`
-                  : "No room lock"}
+                Next allowed:{" "}
+                {allowedNextRooms
+                  .map((r) => resolveInboxRoomDisplay(r).label)
+                  .join(", ")}
               </p>
             </div>
           </div>
@@ -287,7 +407,7 @@ export default function CaregiverDashboardPage() {
               isDark ? "text-[#8b948a]" : "text-[#62665e]"
             }`}
           >
-            Active Room Dwell Timer
+            Continuous Dwell Timer
           </p>
           <p
             className={`mt-2 font-mono text-3xl font-bold ${
@@ -311,7 +431,7 @@ export default function CaregiverDashboardPage() {
           >
             {isDwellAlert
               ? "Dwell threshold exceeded!"
-              : "Continuous time in current room"}
+              : "Counts continuously until next valid room"}
           </p>
         </article>
 
@@ -321,17 +441,17 @@ export default function CaregiverDashboardPage() {
               isDark ? "text-[#8b948a]" : "text-[#62665e]"
             }`}
           >
-            Episode Room Visits
+            Valid Route Transitions
           </p>
           <p className="mt-2 font-mono text-3xl font-bold">
-            {assessment?.room_visits ?? 0}
+            {extendedSensor?.transition_count ?? assessment?.room_visits ?? 0}
           </p>
           <p
-            className={`mt-1 text-xs ${
+            className={`mt-1 truncate text-xs ${
               isDark ? "text-[#8b948a]" : "text-[#62665e]"
             }`}
           >
-            Transitions since last bedroom reset
+            Last: {extendedSensor?.last_transition ?? "NIL"}
           </p>
         </article>
 
@@ -363,31 +483,90 @@ export default function CaregiverDashboardPage() {
         </article>
       </section>
 
-      {/* Interactive 4-Room Floorplan & Dwell Gauges */}
+      {/* Route-Based Sensor Activation Topology */}
       <section className={`rounded-3xl border p-5 sm:p-6 ${cardSurface}`}>
         <div className="flex flex-col justify-between gap-2 sm:flex-row sm:items-center">
           <div>
-            <h2 className="text-lg font-bold tracking-tight">
-              Live 4-Room Floorplan &amp; Dwell Thresholds
-            </h2>
             <p
-              className={`text-xs ${
-                isDark ? "text-[#8b948a]" : "text-[#62665e]"
+              className={`text-[11px] font-bold uppercase tracking-[0.18em] ${
+                isDark ? "text-[#6eb795]" : "text-[#378d6b]"
               }`}
             >
-              Real-time PIR motion states and live dwell countdowns against
-              configured room limits.
+              Route-Based Sensor Activation Logic
             </p>
+            <h2 className="mt-0.5 text-lg font-bold tracking-tight">
+              Allowed House Path &amp; Live 4-Room Dwell Monitors
+            </h2>
           </div>
           <span
             className={`font-mono text-xs ${
               isDark ? "text-[#8b948a]" : "text-[#62665e]"
             }`}
           >
-            Updated: {lastUpdatedText}
+            {lastUpdatedText}
           </span>
         </div>
 
+        {/* Active Route Rule Banner */}
+        <div
+          className={`mt-4 rounded-2xl border px-4 py-3 text-xs font-medium ${subSurface}`}
+        >
+          <span className="font-bold uppercase tracking-wider text-[#46a77e]">
+            Active Path Rule:{" "}
+          </span>
+          <span>{getRouteRuleSummary(activeRoomKey)}</span>
+        </div>
+
+        {/* Connected Floorplan Path Strip: Washroom <-> Bedroom <-> Living Room <-> Kitchen */}
+        <div className="mt-4 flex flex-wrap items-center justify-center gap-2 sm:gap-3">
+          {HOUSE_TOPOLOGY.map((node, index) => {
+            const isOccupied = activeRoomKey === node.key;
+            const isEnabled = allowedNextRooms.includes(node.key);
+            return (
+              <div key={node.key} className="flex items-center gap-2 sm:gap-3">
+                <div
+                  className={`flex items-center gap-2 rounded-xl border-2 px-3.5 py-2 text-xs font-bold transition-all ${
+                    isOccupied
+                      ? "border-[#46a77e] bg-[#46a77e] text-[#10251b] shadow-sm"
+                      : isEnabled
+                        ? isDark
+                          ? "border-[#46a77e]/60 bg-[#17281f] text-[#9be0be]"
+                          : "border-[#378d6b]/60 bg-[#e6f4ed] text-[#1d5c43]"
+                        : isDark
+                          ? "border-[#2c352d] bg-[#141915] text-[#6d756c] opacity-65"
+                          : "border-[#e3e0d6] bg-[#f2efe8] text-[#8a8e85] opacity-70"
+                  }`}
+                >
+                  <RoomGlyph
+                    kind={resolveInboxRoomDisplay(node.key).iconKind}
+                    className="h-4 w-4"
+                  />
+                  <span>{node.shortLabel}</span>
+                  <span className="rounded px-1.5 py-0.5 text-[9px] uppercase tracking-wider bg-black/10">
+                    {isOccupied
+                      ? "Current"
+                      : isEnabled
+                        ? "Enabled"
+                        : "Disabled"}
+                  </span>
+                </div>
+
+                {index < HOUSE_TOPOLOGY.length - 1 && (
+                  <span
+                    aria-hidden="true"
+                    className={`font-mono text-sm font-bold ${
+                      isDark ? "text-[#6eb795]" : "text-[#378d6b]"
+                    }`}
+                  >
+                    ↔
+                  </span>
+                )}
+              </div>
+            );
+          })}
+        </div>
+
+        {/* 4 Room Cards */}
         <div className="mt-5 grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-4">
           {rooms.map((room) => {
             const ratio =
@@ -420,7 +599,11 @@ export default function CaregiverDashboardPage() {
                         : isDark
                           ? "border-[#46a77e] bg-[#16241d]"
                           : "border-[#378d6b] bg-[#ebf6f0]"
-                    : `${subSurface} border-transparent`
+                    : room.isPathEnabled
+                      ? isDark
+                        ? "border-[#2e493b] bg-[#161e18]"
+                        : "border-[#a7d4be] bg-[#f4faf6]"
+                      : `${subSurface} border-transparent opacity-75`
                 }`}
               >
                 <div>
@@ -432,9 +615,11 @@ export default function CaregiverDashboardPage() {
                             ? isOverLimit
                               ? "bg-[#d64545] text-white"
                               : "bg-[#46a77e] text-[#10251b]"
-                            : isDark
-                              ? "bg-[#222a23] text-[#8b948a]"
-                              : "bg-[#e5e2d8] text-[#555a52]"
+                            : room.isPathEnabled
+                              ? "bg-[#46a77e]/20 text-[#46a77e]"
+                              : isDark
+                                ? "bg-[#222a23] text-[#8b948a]"
+                                : "bg-[#e5e2d8] text-[#555a52]"
                         }`}
                       >
                         <RoomGlyph kind={room.iconKind} className="h-4 w-4" />
@@ -453,29 +638,33 @@ export default function CaregiverDashboardPage() {
 
                     <span
                       className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[10px] font-bold uppercase ${
-                        room.isCurrent || room.sensorActive
+                        room.isCurrent
                           ? isOverLimit
                             ? "bg-[#d64545] text-white"
-                            : "bg-[#46a77e]/20 text-[#46a77e]"
-                          : isDark
-                            ? "bg-[#222a23] text-[#8b948a]"
-                            : "bg-[#e5e2d8] text-[#62665e]"
+                            : "bg-[#46a77e] text-[#10251b]"
+                          : room.isPathEnabled
+                            ? "bg-[#46a77e]/20 text-[#46a77e]"
+                            : isDark
+                              ? "bg-[#222a23] text-[#8b948a]"
+                              : "bg-[#e5e2d8] text-[#62665e]"
                       }`}
                     >
                       <span
                         className={`h-1.5 w-1.5 rounded-full ${
-                          room.isCurrent || room.sensorActive
+                          room.isCurrent
                             ? isOverLimit
                               ? "animate-ping bg-white"
-                              : "animate-pulse bg-[#46a77e]"
-                            : "bg-current opacity-50"
+                              : "animate-pulse bg-[#10251b]"
+                            : room.isPathEnabled
+                              ? "bg-[#46a77e]"
+                              : "bg-current opacity-50"
                         }`}
                       />
                       {room.isCurrent
                         ? "OCCUPIED"
-                        : room.sensorActive
-                          ? "MOTION"
-                          : "IDLE"}
+                        : room.isPathEnabled
+                          ? "ENABLED"
+                          : "DISABLED"}
                     </span>
                   </div>
 
@@ -491,6 +680,15 @@ export default function CaregiverDashboardPage() {
                       {room.limitLabel}
                     </span>
                   </div>
+
+                  <p
+                    className={`mt-1 text-[10px] font-medium ${
+                      isDark ? "text-[#8b948a]" : "text-[#62665e]"
+                    }`}
+                  >
+                    PIR Pulse:{" "}
+                    {room.rawPirHigh ? "HIGH (Motion)" : "LOW (Idle)"}
+                  </p>
                 </div>
 
                 <div className="mt-3">
@@ -521,7 +719,6 @@ export default function CaregiverDashboardPage() {
 
       {/* LSTM Assessment & Current Episode Route */}
       <section className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-        {/* LSTM Neural Model Diagnostics */}
         <article
           className={`flex flex-col justify-between rounded-3xl border p-5 sm:p-6 lg:col-span-6 ${cardSurface}`}
         >
@@ -576,7 +773,6 @@ export default function CaregiverDashboardPage() {
               )}
             </div>
 
-            {/* Score Probability Bars */}
             <div className="mt-4 space-y-3">
               <div>
                 <div className="flex justify-between text-xs font-semibold">
@@ -640,7 +836,6 @@ export default function CaregiverDashboardPage() {
           </div>
         </article>
 
-        {/* Active Movement Route Timeline */}
         <article
           className={`flex flex-col justify-between rounded-3xl border p-5 sm:p-6 lg:col-span-6 ${cardSurface}`}
         >
@@ -674,14 +869,14 @@ export default function CaregiverDashboardPage() {
                 isDark ? "text-[#8b948a]" : "text-[#62665e]"
               }`}
             >
-              Live progression of room visits in the current monitoring window.
-              Resets automatically after {settings.bedroom_reset_seconds}s in
-              the Bedroom.
+              Live progression of valid route-filtered room visits. Resets
+              automatically after {settings.bedroom_reset_seconds}s in the
+              Bedroom.
             </p>
 
             <div className={`mt-4 rounded-2xl border p-4 ${subSurface}`}>
               <MovementRouteTimeline
-                route={assessment?.route}
+                route={effectiveRoute}
                 currentRoom={sensorData?.c_pos}
                 isDark={isDark}
                 tone={isAbnormal ? "high" : "medium"}
@@ -700,7 +895,7 @@ export default function CaregiverDashboardPage() {
             <span>
               Raw Route:{" "}
               <strong className="font-mono text-current">
-                {assessment?.route || "Awaiting transition"}
+                {effectiveRoute || "Awaiting transition"}
               </strong>
             </span>
             {isMedium || isAbnormal ? (
@@ -718,7 +913,6 @@ export default function CaregiverDashboardPage() {
 
       {/* Live Console Output & Recent Room Transitions */}
       <section className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-        {/* Live Assessment Terminal */}
         <article
           className={`rounded-3xl border p-5 sm:p-6 lg:col-span-7 ${cardSurface}`}
         >
@@ -744,11 +938,10 @@ export default function CaregiverDashboardPage() {
           <pre className="mt-4 max-h-64 overflow-auto rounded-2xl border border-[#2c352d] bg-[#101411] p-4 font-mono text-xs leading-relaxed text-[#b7e4cc]">
             {assessment?.terminal_output?.trim()
               ? assessment.terminal_output
-              : `[SYSTEM] Connected to Dementia2k26/assessment\n[STATE]  Active Room: ${sensorData?.c_pos ?? "WAITING"} | Dwell: ${sensorData?.t_spend ?? 0}s\n[MODEL]  Prediction: ${prediction}\n[INFO]   Waiting for next inference log packet...`}
+              : `[SYSTEM] Connected to Dementia2k26/data & assessment\n[STATE]  Latched Room: ${sensorData?.c_pos ?? "WAITING"} | Dwell: ${sensorData?.t_spend ?? 0}s\n[PATH]   Next Enabled: ${allowedNextRooms.join(", ")}\n[MODEL]  Prediction: ${prediction}`}
           </pre>
         </article>
 
-        {/* Recent Room Transitions */}
         <article
           className={`flex flex-col justify-between rounded-3xl border p-5 sm:p-6 lg:col-span-5 ${cardSurface}`}
         >
@@ -783,7 +976,8 @@ export default function CaregiverDashboardPage() {
                 }`}
               >
                 No room transitions recorded in this session yet. Movement steps
-                appear here automatically as the patient changes rooms.
+                appear here automatically as the patient moves along enabled
+                paths.
               </div>
             ) : (
               <ul className="mt-4 space-y-2.5">

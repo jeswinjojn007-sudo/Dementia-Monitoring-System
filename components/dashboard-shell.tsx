@@ -40,6 +40,12 @@ import {
   parseInboxRecord,
   type InboxAlertRecord,
 } from "@/lib/alert-inbox";
+import {
+  advanceEpisodeState,
+  createInitialEpisodeState,
+  evaluateLiveAssessment,
+  type EpisodeTrackerState,
+} from "@/lib/live-route-engine";
 
 export type RuleStatus =
   | "NORMAL"
@@ -73,6 +79,16 @@ export interface SensorData {
   w_thresh?: number;
   l_thresh?: number;
   k_thresh?: number;
+  occupied_b?: number;
+  occupied_w?: number;
+  occupied_l?: number;
+  occupied_k?: number;
+  sensor_enable_b?: number;
+  sensor_enable_w?: number;
+  sensor_enable_l?: number;
+  sensor_enable_k?: number;
+  last_transition?: string;
+  transition_count?: number;
 }
 
 export interface ThresholdConfig {
@@ -260,11 +276,29 @@ export function DashboardShell({ children }: { children: ReactNode }) {
     });
   }, [audioController]);
 
-  const lastRecordedRouteRef = useRef<string>("");
   const latestRoomRef = useRef<string | null>(null);
   const sensorLoadedRef = useRef<boolean>(false);
   const pendingMirrorAssessmentRef = useRef<AssessmentData | null>(null);
   const mirroredEventIdsRef = useRef<Set<string>>(new Set());
+
+  const episodeStateRef = useRef<EpisodeTrackerState>(
+    createInitialEpisodeState(),
+  );
+  const thresholdsRefLive = useRef<ThresholdConfig>(thresholds);
+  const settingsRefLive = useRef<SystemSettings>(settings);
+  const lastAssessmentWriteRef = useRef<{
+    prediction: string;
+    route: string;
+    writtenAt: number;
+  }>({ prediction: "", route: "", writtenAt: 0 });
+
+  useEffect(() => {
+    thresholdsRefLive.current = thresholds;
+  }, [thresholds]);
+
+  useEffect(() => {
+    settingsRefLive.current = settings;
+  }, [settings]);
 
   const handledAbnormalSignaturesRef = useRef<Set<string>>(new Set());
   const currentAbnormalSignatureRef = useRef<string | null>(null);
@@ -322,6 +356,7 @@ export function DashboardShell({ children }: { children: ReactNode }) {
       pendingMirrorAssessmentRef.current = null;
       sensorLoadedRef.current = false;
       latestRoomRef.current = null;
+      episodeStateRef.current = createInitialEpisodeState();
       currentAbnormalSignatureRef.current = null;
       previousPredictionRef.current = undefined;
       prefsLoadedRef.current = false;
@@ -414,6 +449,84 @@ export function DashboardShell({ children }: { children: ReactNode }) {
           pendingMirrorAssessmentRef.current = null;
           syncAssessmentToInbox(pending);
         }
+
+        // Built-in Route-Filtered & Dwell-Time Sequence Evaluator
+        if (val && settingsRefLive.current.lstm_enabled) {
+          const { nextState, didTransition, transitionLabel } =
+            advanceEpisodeState(
+              episodeStateRef.current,
+              val,
+              settingsRefLive.current,
+            );
+          episodeStateRef.current = nextState;
+
+          const nowSec = Math.floor(Date.now() / 1000);
+          const computed = evaluateLiveAssessment(
+            nextState,
+            val,
+            thresholdsRefLive.current,
+            settingsRefLive.current,
+            nowSec,
+          );
+
+          if (didTransition && transitionLabel) {
+            setHistory((prev) => [
+              {
+                id: `live-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+                room: val.c_pos || "Active",
+                route: transitionLabel,
+                status: computed.final_prediction,
+                time: new Date().toLocaleTimeString(),
+              },
+              ...prev.slice(0, 99),
+            ]);
+          }
+
+          setAssessment((prev) => ({
+            ...computed,
+            updated_at:
+              prev &&
+              prev.final_prediction === computed.final_prediction &&
+              prev.route === computed.route &&
+              prev.updated_at
+                ? prev.updated_at
+                : nowSec,
+          }));
+
+          const lastWrite = lastAssessmentWriteRef.current;
+          const classificationChanged =
+            lastWrite.prediction !== computed.final_prediction;
+          const routeChanged = lastWrite.route !== computed.route;
+          const periodicRefreshDue =
+            (computed.final_prediction === "ABNORMAL" ||
+              computed.final_prediction === "MEDIUM ABNORMAL") &&
+            nowSec - lastWrite.writtenAt >= 10;
+
+          if (
+            didTransition ||
+            classificationChanged ||
+            routeChanged ||
+            periodicRefreshDue
+          ) {
+            const eventTimestamp =
+              classificationChanged || routeChanged || !lastWrite.writtenAt
+                ? nowSec
+                : lastWrite.writtenAt;
+
+            lastAssessmentWriteRef.current = {
+              prediction: computed.final_prediction,
+              route: computed.route,
+              writtenAt: eventTimestamp,
+            };
+
+            const payload: AssessmentData = {
+              ...computed,
+              updated_at: eventTimestamp,
+            };
+
+            void set(assessmentRef, payload).catch(() => {});
+          }
+        }
       },
       (err) => {
         sensorLoadedRef.current = true;
@@ -425,23 +538,10 @@ export function DashboardShell({ children }: { children: ReactNode }) {
       assessmentRef,
       (snap) => {
         const val = (snap.val() as AssessmentData | null) ?? null;
+        if (!val) return;
         setAssessment(val);
 
         syncAssessmentToInbox(val);
-
-        if (val?.route && val.route !== lastRecordedRouteRef.current) {
-          lastRecordedRouteRef.current = val.route;
-          setHistory((prev) => [
-            {
-              id: `live-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-              room: latestRoomRef.current || "Active",
-              route: val.route || "-",
-              status: val.final_prediction || "MONITORING",
-              time: new Date().toLocaleTimeString(),
-            },
-            ...prev.slice(0, 99),
-          ]);
-        }
 
         const nextPrediction = val?.final_prediction;
         const baseSig = buildAbnormalEventSignature(val);
@@ -462,7 +562,7 @@ export function DashboardShell({ children }: { children: ReactNode }) {
         }
         previousPredictionRef.current = nextPrediction;
 
-        const identity = val ? buildDeterministicInboxIdentity(val) : null;
+        const identity = buildDeterministicInboxIdentity(val);
         const eventSig = identity
           ? identity.eventId
           : `${baseSig}|ep:${abnormalEpisodeCounterRef.current}`;
@@ -845,8 +945,6 @@ export function DashboardShell({ children }: { children: ReactNode }) {
     [assessment],
   );
 
-  // Match the active assessment to its stored event snapshot in Dementia2k26/inbox
-  // so subsequent sensor movement never mutates the alert's event-time room or route.
   const activeEventRecord = useMemo(() => {
     if (!activeAssessmentIdentity) return null;
     return (
@@ -1213,7 +1311,7 @@ export function DashboardShell({ children }: { children: ReactNode }) {
               </div>
 
               <div className="flex flex-wrap items-center gap-2.5">
-                {/* <Link
+                <Link
                   href="/dashboard/inbox"
                   className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-bold transition-colors ${
                     unreadInboxCount > 0
@@ -1225,7 +1323,7 @@ export function DashboardShell({ children }: { children: ReactNode }) {
                 >
                   Inbox
                   {unreadInboxCount > 0 && <span>({unreadInboxCount})</span>}
-                </Link> */}
+                </Link>
 
                 <button
                   type="button"
@@ -1322,3 +1420,5 @@ export function DashboardShell({ children }: { children: ReactNode }) {
     </DashboardContext.Provider>
   );
 }
+
+export default DashboardShell;

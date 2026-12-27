@@ -9,6 +9,9 @@ import {
   RoomGlyph,
 } from "@/components/movement-route-timeline";
 import {
+  clearAcknowledgedInboxAlertsInFirebase,
+  clearAllInboxAlertsInFirebase,
+  deleteInboxAlertInFirebase,
   formatInboxTimestamp,
   formatLstmScore,
   REASON_UNAVAILABLE_TEXT,
@@ -26,6 +29,11 @@ const FILTER_OPTIONS: { id: InboxFilterOption; label: string }[] = [
   { id: "ACKNOWLEDGED", label: "Acknowledged" },
 ];
 
+type ClearActionTarget =
+  | { mode: "ALL" }
+  | { mode: "ACKNOWLEDGED" }
+  | { mode: "SINGLE"; alertId: string };
+
 export default function AlertInboxPage() {
   const { isDark } = useTheme();
   const { user, profile, loading: authLoading } = useAuth();
@@ -38,6 +46,7 @@ export default function AlertInboxPage() {
     inboxHasMore,
     loadMoreInboxAlerts,
     acknowledgeInboxAlert,
+    setFeedback,
   } = useDashboard();
 
   const [activeFilter, setActiveFilter] = useState<InboxFilterOption>("ALL");
@@ -48,6 +57,12 @@ export default function AlertInboxPage() {
     alertId: string;
     message: string;
   } | null>(null);
+
+  const [clearTarget, setClearTarget] = useState<ClearActionTarget | null>(
+    null,
+  );
+  const [isClearing, setIsClearing] = useState<boolean>(false);
+  const [clearError, setClearError] = useState<string | null>(null);
 
   const isAuthorized =
     Boolean(user && profile) &&
@@ -132,6 +147,71 @@ export default function AlertInboxPage() {
     }
   };
 
+  const openClearModal = (target: ClearActionTarget) => {
+    setClearError(null);
+    setClearTarget(target);
+  };
+
+  const closeClearModal = () => {
+    if (isClearing) return;
+    setClearError(null);
+    setClearTarget(null);
+  };
+
+  const handleConfirmClear = async () => {
+    if (!clearTarget) return;
+    setClearError(null);
+    setIsClearing(true);
+
+    try {
+      if (clearTarget.mode === "ALL") {
+        const count = summary.total;
+        await clearAllInboxAlertsInFirebase();
+        setSelectedAlertId(null);
+        setFeedback({
+          type: "success",
+          text:
+            count > 0
+              ? `Cleared all ${count}${inboxHasMore ? "+" : ""} alert(s) from the Alert Inbox.`
+              : "Alert Inbox cleared.",
+        });
+      } else if (clearTarget.mode === "ACKNOWLEDGED") {
+        const ackIds = inboxAlerts
+          .filter((item) => item.acknowledged)
+          .map((item) => item.alert_id);
+
+        if (ackIds.length > 0) {
+          await clearAcknowledgedInboxAlertsInFirebase(ackIds);
+        }
+        if (selectedAlert?.acknowledged) {
+          setSelectedAlertId(null);
+        }
+        setFeedback({
+          type: "success",
+          text: `Cleared ${ackIds.length} acknowledged alert(s) from the Alert Inbox.`,
+        });
+      } else {
+        await deleteInboxAlertInFirebase(clearTarget.alertId);
+        if (selectedAlertId === clearTarget.alertId) {
+          setSelectedAlertId(null);
+        }
+        setFeedback({
+          type: "success",
+          text: "Alert deleted from the Alert Inbox.",
+        });
+      }
+      setClearTarget(null);
+    } catch (err) {
+      setClearError(
+        err instanceof Error
+          ? err.message
+          : "Failed to clear alerts. Check your Firebase permissions and retry.",
+      );
+    } finally {
+      setIsClearing(false);
+    }
+  };
+
   const cardSurface = isDark
     ? "border-[#2c352d] bg-[#1a201b]"
     : "border-[#d8d5ca] bg-[#f8f6f0]";
@@ -170,7 +250,7 @@ export default function AlertInboxPage() {
 
   return (
     <div className="space-y-8">
-      {/* Page Heading */}
+      {/* Page Heading & Clear Actions */}
       <div className="flex flex-col justify-between gap-4 sm:flex-row sm:items-end">
         <div>
           <p
@@ -194,7 +274,7 @@ export default function AlertInboxPage() {
           </p>
         </div>
 
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
           <span
             className={`inline-flex items-center gap-2 rounded-full border px-3.5 py-1.5 text-xs font-bold ${
               unreadInboxCount > 0
@@ -213,6 +293,36 @@ export default function AlertInboxPage() {
             />
             {unreadInboxCount} Unread
           </span>
+
+          {!inboxLoading && summary.acknowledged > 0 && (
+            <button
+              type="button"
+              disabled={isClearing}
+              onClick={() => openClearModal({ mode: "ACKNOWLEDGED" })}
+              className={`rounded-xl border px-3.5 py-2 text-xs font-bold uppercase tracking-wider transition-colors disabled:opacity-60 ${
+                isDark
+                  ? "border-[#38463a] bg-[#1a201b] text-[#f2efe8] hover:border-[#6eb795]"
+                  : "border-[#d8d5ca] bg-[#f8f6f0] text-[#171916] hover:border-[#378d6b]"
+              }`}
+            >
+              Clear Acknowledged ({summary.acknowledged})
+            </button>
+          )}
+
+          {!inboxLoading && summary.total > 0 && (
+            <button
+              type="button"
+              disabled={isClearing}
+              onClick={() => openClearModal({ mode: "ALL" })}
+              className={`rounded-xl border px-3.5 py-2 text-xs font-bold uppercase tracking-wider transition-colors disabled:opacity-60 ${
+                isDark
+                  ? "border-[#8f3232] bg-[#2a1515] text-[#f5bcbc] hover:bg-[#d64545] hover:text-white"
+                  : "border-[#e0a8a8] bg-[#fdf2f2] text-[#8c1d1d] hover:bg-[#d64545] hover:text-white"
+              }`}
+            >
+              Clear All
+            </button>
+          )}
         </div>
       </div>
 
@@ -594,6 +704,24 @@ export default function AlertInboxPage() {
                     >
                       View Details
                     </button>
+
+                    <button
+                      type="button"
+                      disabled={isClearing}
+                      onClick={() =>
+                        openClearModal({
+                          mode: "SINGLE",
+                          alertId: alert.alert_id,
+                        })
+                      }
+                      className={`ml-auto rounded-xl border px-3.5 py-2 text-xs font-bold uppercase tracking-wider transition-colors disabled:opacity-60 ${
+                        isDark
+                          ? "border-[#5e2b2b] bg-[#141915] text-[#f5bcbc] hover:border-[#d64545] hover:bg-[#d64545] hover:text-white"
+                          : "border-[#e0a8a8] bg-white text-[#8c1d1d] hover:border-[#d64545] hover:bg-[#d64545] hover:text-white"
+                      }`}
+                    >
+                      Delete
+                    </button>
                   </div>
                 </article>
               );
@@ -802,6 +930,24 @@ export default function AlertInboxPage() {
             </dl>
 
             <div className="mt-6 flex flex-wrap items-center justify-end gap-3">
+              <button
+                type="button"
+                disabled={isClearing}
+                onClick={() =>
+                  openClearModal({
+                    mode: "SINGLE",
+                    alertId: selectedAlert.alert_id,
+                  })
+                }
+                className={`mr-auto rounded-xl border px-4 py-2.5 text-xs font-bold uppercase tracking-wider transition-colors disabled:opacity-60 ${
+                  isDark
+                    ? "border-[#8f3232] bg-[#2a1515] text-[#f5bcbc] hover:bg-[#d64545] hover:text-white"
+                    : "border-[#e0a8a8] bg-[#fdf2f2] text-[#8c1d1d] hover:bg-[#d64545] hover:text-white"
+                }`}
+              >
+                Delete Alert
+              </button>
+
               {!selectedAlert.acknowledged && (
                 <button
                   type="button"
@@ -821,6 +967,95 @@ export default function AlertInboxPage() {
                 className="rounded-xl bg-[#46a77e] px-5 py-2.5 text-xs font-bold uppercase tracking-wider text-[#10251b] hover:bg-[#378f6b] hover:text-white"
               >
                 Close Details
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Clear / Delete Confirmation Modal */}
+      {clearTarget && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="clear-alerts-title"
+          onClick={closeClearModal}
+          className="fixed inset-0 z-[60] flex items-center justify-center bg-black/65 p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className={`w-full max-w-md rounded-3xl border p-6 shadow-xl sm:p-7 ${
+              isDark
+                ? "border-[#5e2b2b] bg-[#1a201b] text-[#f2efe8]"
+                : "border-[#e0a8a8] bg-[#f8f6f0] text-[#171916]"
+            }`}
+          >
+            <p className="text-xs font-bold uppercase tracking-[0.2em] text-[#d64545]">
+              Confirm Deletion
+            </p>
+            <h2
+              id="clear-alerts-title"
+              className="mt-1.5 text-xl font-bold tracking-tight"
+            >
+              {clearTarget.mode === "ALL"
+                ? "Clear All Inbox Alerts?"
+                : clearTarget.mode === "ACKNOWLEDGED"
+                  ? "Clear Acknowledged Alerts?"
+                  : "Delete This Alert?"}
+            </h2>
+
+            <p
+              className={`mt-2.5 text-sm leading-relaxed ${
+                isDark ? "text-[#a8b0a7]" : "text-[#555a52]"
+              }`}
+            >
+              {clearTarget.mode === "ALL"
+                ? `This permanently deletes all ${summary.total}${inboxHasMore ? "+" : ""} alerts from Firebase (${summary.unread} unread, ${summary.acknowledged} acknowledged). This cannot be undone.`
+                : clearTarget.mode === "ACKNOWLEDGED"
+                  ? `This permanently removes the ${summary.acknowledged} loaded acknowledged alert(s). Unread alerts will stay in your inbox.`
+                  : "This permanently removes this alert snapshot from the Alert Inbox in Firebase."}
+            </p>
+
+            {clearError && (
+              <div
+                role="alert"
+                className={`mt-4 rounded-xl border px-3.5 py-2.5 text-xs font-medium ${
+                  isDark
+                    ? "border-[#8f3232] bg-[#2a1515] text-[#f5bcbc]"
+                    : "border-[#e0a8a8] bg-[#fdf2f2] text-[#8c1d1d]"
+                }`}
+              >
+                {clearError}
+              </div>
+            )}
+
+            <div className="mt-6 flex flex-wrap items-center justify-end gap-2.5">
+              <button
+                type="button"
+                disabled={isClearing}
+                onClick={closeClearModal}
+                className={`rounded-xl border px-4 py-2.5 text-xs font-bold uppercase tracking-wider disabled:opacity-60 ${
+                  isDark
+                    ? "border-[#2c352d] bg-[#141915] hover:border-[#6eb795]"
+                    : "border-[#d8d5ca] bg-[#f2efe8] hover:border-[#378d6b]"
+                }`}
+              >
+                Cancel
+              </button>
+
+              <button
+                type="button"
+                disabled={isClearing}
+                onClick={() => void handleConfirmClear()}
+                className="rounded-xl bg-[#d64545] px-5 py-2.5 text-xs font-bold uppercase tracking-wider text-white transition-colors hover:bg-[#b03030] disabled:opacity-60"
+              >
+                {isClearing
+                  ? "Clearing..."
+                  : clearTarget.mode === "ALL"
+                    ? "Clear All Alerts"
+                    : clearTarget.mode === "ACKNOWLEDGED"
+                      ? "Clear Acknowledged"
+                      : "Delete Alert"}
               </button>
             </div>
           </div>

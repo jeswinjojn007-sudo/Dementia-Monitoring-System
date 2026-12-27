@@ -1,4 +1,4 @@
-import { ref, runTransaction } from "firebase/database";
+import { ref, remove, runTransaction, update } from "firebase/database";
 import { db } from "@/lib/firebase";
 
 export type InboxAlertType = "ABNORMAL" | "MEDIUM ABNORMAL";
@@ -24,6 +24,7 @@ export interface ParsedRouteStep {
   canonical: CanonicalRoomKey | null;
   isUnknown: boolean;
   iconKind: RoomIconKind;
+  isValidTransition: boolean;
 }
 
 export type InboxFilterOption =
@@ -82,6 +83,40 @@ const DISPLAY_ROOM_MAP: Record<CanonicalRoomKey, string> = {
   living_room: "Living Room",
   kitchen: "Kitchen",
 };
+
+/**
+ * Route-based sensor activation topology:
+ * Washroom <-> Bedroom <-> Living Room <-> Kitchen
+ */
+export const ALLOWED_ROOM_TRANSITIONS: Record<
+  CanonicalRoomKey,
+  readonly CanonicalRoomKey[]
+> = {
+  bedroom: ["washroom", "living_room"],
+  washroom: ["bedroom"],
+  living_room: ["bedroom", "kitchen"],
+  kitchen: ["living_room"],
+};
+
+export function getAllowedNextRooms(
+  currentRoom: CanonicalRoomKey | null,
+): readonly CanonicalRoomKey[] {
+  if (!currentRoom) {
+    // Rule 1: Before monitoring starts, only Bedroom is enabled
+    return ["bedroom"];
+  }
+  return ALLOWED_ROOM_TRANSITIONS[currentRoom];
+}
+
+export function isValidRoomTransition(
+  fromRoom: CanonicalRoomKey | null,
+  toRoom: CanonicalRoomKey | null,
+): boolean {
+  if (!toRoom) return false;
+  if (!fromRoom) return toRoom === "bedroom";
+  if (fromRoom === toRoom) return false;
+  return ALLOWED_ROOM_TRANSITIONS[fromRoom].includes(toRoom);
+}
 
 export const ROOM_UNAVAILABLE_TEXT = "Current room information unavailable.";
 export const UNKNOWN_ROOM_TEXT = "Unknown room.";
@@ -166,8 +201,8 @@ export function formatInboxRoomName(raw?: string | null): string {
 }
 
 /**
- * Parse the Python route (string like "bedroom -> living room -> kitchen -> living room -> kitchen"
- * or string[]) into chronological steps while preserving EVERY repeated room visit.
+ * Parse the route (string like "bedroom -> living room -> kitchen" or string[])
+ * into chronological steps while checking each step against the allowed house topology.
  */
 export function parseMovementRouteSteps(
   rawRoute?: string | string[] | null,
@@ -199,11 +234,22 @@ export function parseMovementRouteSteps(
   }
 
   const steps: ParsedRouteStep[] = [];
+  let previousCanonical: CanonicalRoomKey | null = null;
+
   for (const token of rawTokens) {
     const resolved = resolveInboxRoomDisplay(token);
     if (resolved.status === "unavailable") {
       continue;
     }
+
+    const validStep = isValidRoomTransition(
+      previousCanonical,
+      resolved.canonical,
+    );
+    if (resolved.canonical) {
+      previousCanonical = resolved.canonical;
+    }
+
     steps.push({
       stepNumber: steps.length + 1,
       raw: token,
@@ -211,10 +257,34 @@ export function parseMovementRouteSteps(
       canonical: resolved.canonical,
       isUnknown: resolved.status === "unknown",
       iconKind: resolved.iconKind,
+      isValidTransition: validStep,
     });
   }
 
   return steps;
+}
+
+export function validateMovementRoute(rawRoute?: string | string[] | null): {
+  isValidRoute: boolean;
+  steps: ParsedRouteStep[];
+  invalidTransitions: string[];
+} {
+  const steps = parseMovementRouteSteps(rawRoute);
+  const invalidTransitions: string[] = [];
+
+  for (let i = 0; i < steps.length; i += 1) {
+    const step = steps[i];
+    if (!step.isValidTransition) {
+      const prevLabel = i === 0 ? "Start (NIL)" : steps[i - 1].label;
+      invalidTransitions.push(`${prevLabel} -> ${step.label}`);
+    }
+  }
+
+  return {
+    isValidRoute: invalidTransitions.length === 0,
+    steps,
+    invalidTransitions,
+  };
 }
 
 export function normalizeRouteStorageString(
@@ -235,7 +305,7 @@ export function normalizeRouteStorageString(
 
 /**
  * Ensure current_room belongs to the same event as the route.
- * If live c_pos already changed to a different room after Python generated the assessment,
+ * If live c_pos already changed to a different room after the assessment was generated,
  * use the final room of the event's route so an old route is never paired with a newer room.
  */
 export function resolveSynchronizedEventRoom(
@@ -348,7 +418,7 @@ export function buildDeterministicInboxIdentity(
 }
 
 /**
- * Atomically mirror a qualifying Python assessment (`ABNORMAL` or `MEDIUM ABNORMAL`)
+ * Atomically mirror a qualifying assessment (`ABNORMAL` or `MEDIUM ABNORMAL`)
  * into `Dementia2k26/inbox/{alertId}` with event-synchronized room and route.
  */
 export async function mirrorAssessmentToInbox(
@@ -564,4 +634,33 @@ export async function acknowledgeInboxAlertInFirebase(
       acknowledged_by_name: caregiverName?.trim() || null,
     };
   });
+}
+
+export async function deleteInboxAlertInFirebase(
+  alertId: string,
+): Promise<void> {
+  const trimmed = alertId.trim();
+  if (!trimmed) {
+    throw new Error("Alert ID is required to delete an alert.");
+  }
+  await remove(ref(db, `Dementia2k26/inbox/${trimmed}`));
+}
+
+export async function clearAcknowledgedInboxAlertsInFirebase(
+  alertIds: string[],
+): Promise<void> {
+  const uniqueIds = Array.from(
+    new Set(alertIds.map((id) => id.trim()).filter(Boolean)),
+  );
+  if (uniqueIds.length === 0) return;
+
+  const updates: Record<string, null> = {};
+  for (const id of uniqueIds) {
+    updates[id] = null;
+  }
+  await update(ref(db, "Dementia2k26/inbox"), updates);
+}
+
+export async function clearAllInboxAlertsInFirebase(): Promise<void> {
+  await remove(ref(db, "Dementia2k26/inbox"));
 }

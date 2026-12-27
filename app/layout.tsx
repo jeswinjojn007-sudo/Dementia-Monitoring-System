@@ -5,7 +5,8 @@ import { AuthProvider } from "@/components/auth-provider";
 
 export const metadata: Metadata = {
   title: "Dementia Monitoring",
-  description: "Nighttime Dementia Wandering and Disorientation Detection System",
+  description:
+    "Nighttime Dementia Wandering and Disorientation Detection System",
 };
 
 export default function RootLayout({
